@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SafeRead - check a suspicious message</title>
+<style>
+  :root {
+    --ink: #1b1b1b;
+    --muted: #5d5d5d;
+    --line: #d9d9d9;
+    --bg: #ffffff;
+    --panel: #fafafa;
+    --high: #a3231b;
+    --medium: #8a5a00;
+    --low: #1f5c2e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px 16px 64px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  }
+  main { max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  .lede { margin: 0 0 20px; color: var(--muted); }
+  label { display: block; font-weight: 600; margin-bottom: 6px; }
+  textarea {
+    width: 100%;
+    min-height: 170px;
+    padding: 12px;
+    font: inherit;
+    color: inherit;
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    resize: vertical;
+  }
+  textarea:focus, button:focus { outline: 2px solid #1b1b1b; outline-offset: 2px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 24px; }
+  button {
+    font: inherit;
+    padding: 9px 16px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #fff;
+    color: var(--ink);
+    cursor: pointer;
+  }
+  button.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+  button:hover { border-color: #9a9a9a; }
+  #result { border: 1px solid var(--line); border-radius: 6px; background: var(--panel); padding: 16px; }
+  #result.empty { color: var(--muted); }
+  .level { font-size: 18px; font-weight: 700; margin: 0 0 4px; }
+  .level.high { color: var(--high); }
+  .level.medium { color: var(--medium); }
+  .level.low { color: var(--low); }
+  .level.none { color: var(--low); }
+  .score { color: var(--muted); margin: 0 0 12px; }
+  ul.findings { list-style: none; margin: 0 0 16px; padding: 0; }
+  ul.findings li { border-top: 1px solid var(--line); padding: 12px 0; }
+  ul.findings li:first-child { border-top: 0; }
+  .finding-title { font-weight: 600; margin: 0 0 2px; }
+  .finding-why { margin: 0 0 4px; }
+  .finding-todo { margin: 0; color: var(--muted); }
+  .steps { margin: 0; padding-left: 20px; }
+  .steps li { margin-bottom: 4px; }
+  h2 { font-size: 16px; margin: 20px 0 8px; }
+  footer { margin-top: 28px; color: var(--muted); font-size: 14px; }
+  footer p { margin: 0 0 6px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SafeRead</h1>
+  <p class="lede">Paste a suspicious message. SafeRead lists the warning signs it finds, with a reason for each, and what to do next.</p>
+
+  <label for="message">The message</label>
+  <textarea id="message" placeholder="Paste the SMS, WhatsApp message or email text here. Nothing leaves this page."></textarea>
+
+  <div class="actions">
+    <button class="primary" id="check">Check message</button>
+    <button id="sample">Load a sample scam</button>
+    <button id="clear">Clear</button>
+  </div>
+
+  <div id="result" class="empty" aria-live="polite">
+    Paste a message above and press Check message.
+  </div>
+
+  <footer>
+    <p>Everything runs in this page. No accounts, no tracking, nothing uploaded or stored.</p>
+    <p>SafeRead is a teaching aid, not a verdict. A low score does not mean a message is safe.</p>
+  </footer>
+</main>
+
+<script id="saferead-rules">
+/*
+  SafeRead rule engine.
+  Deterministic pattern matching only: no model calls, no network.
+  Each rule has a weight, a plain-language reason, and a what-to-do line.
+*/
+var RULES = [
+  {
+    id: "urgency",
+    weight: 2,
+    title: "Pressure to act right now",
+    why: "Scams push you to decide before you can check anything.",
+    todo: "Slow down. A real bank or office will still be there in an hour.",
+    test: function (t) {
+      return /\b(urgent|immediately|right now|within \d+ (hours?|minutes?)|before (midnight|today|it'?s too late)|last (warning|chance|reminder)|final notice|expires? (today|in \d+)|act now|hurry)\b/i.test(t);
+    }
+  },
+  {
+    id: "block-threat",
+    weight: 2,
+    title: "Threat that your account or number will be blocked",
+    why: "Banks do not switch off accounts by text message, and a threat is there to scare you into replying.",
+    todo: "Do not reply. Open your bank's own app or the number printed on your card and check there.",
+    test: function (t) {
+      return /\b(account|card|sim|number|service)\b[^.]{0,40}\b(blocked|block|suspended|suspension|deactivated|closed|frozen|disconnected)\b/i.test(t) ||
+             /\b(blocked|suspended|deactivated|frozen)\b[^.]{0,30}\b(account|card|sim)\b/i.test(t);
+    }
+  },
+  {
+    id: "otp",
+    weight: 3,
+    title: "Asks for a code, OTP or password",
+    why: "A one-time code is the last lock on your money. No bank, company or government office will ever ask you for it.",
+    todo: "Never share it. If you already did, call your bank now and ask them to block the transaction.",
+    test: function (t) {
+      return /\b(otp|o\.t\.p|one[- ]time (password|code)|verification code|security code|share (the )?(code|otp)|tell (us|me) the code|enter (the )?code|pin\b|cvv|password)\b/i.test(t);
+    }
+  },
+  {
+    id: "kyc",
+    weight: 2,
+    title: "KYC or details update demanded",
+    why: "KYC renewal happens inside your bank's own app or branch. Links asking you to redo KYC are a common way to collect your details.",
+    todo: "Ignore the link. Check KYC status in your bank's app or at a branch.",
+    test: function (t) {
+      return /\b(kyc|re-?kyc|know your customer|update your (details|information|account|pan)|pan (card )?update|aadhaar (link|update))\b/i.test(t);
+    }
+  },
+  {
+    id: "credentials",
+    weight: 3,
+    title: "Asks for personal details a real sender would already have",
+    why: "Account numbers, card numbers, Aadhaar, date of birth and passwords are exactly what identity thieves need.",
+    todo: "Do not send them. Give details only inside the official app or in person at a branch.",
+    test: function (t) {
+      return /\b(aadhaar|pan number|account number|card number|ifsc|date of birth|dob|mother'?s maiden name|debit card|credit card details|net ?banking (id|password))\b/i.test(t);
+    }
+  },
+  {
+    id: "prize",
+    weight: 2,
+    title: "You have won something you never entered",
+    why: "A prize that arrives unasked is bait. Real draws do not announce winners by random text.",
+    todo: "Do not pay or click to claim it. Delete the message.",
+    test: function (t) {
+      return /\b(you (have )?won|you are (the )?(winner|lucky)|congratulations[^.]{0,40}(won|selected)|lottery|lucky (draw|winner)|jackpot|cash prize|prize money)\b/i.test(t);
+    }
+  },
+  {
+    id: "fee-first",
+    weight: 2,
+    title: "Money wanted up front",
+    why: "A fee, charge or deposit asked for before you receive anything is the oldest scam shape there is.",
+    todo: "Do not pay. Nothing real needs a payment before it pays you.",
+    test: function (t) {
+      return /\b(pay|payment|deposit|transfer|send)\b[^.]{0,60}\b(rs\.?|inr|₹|\$|usd|fee|charges?|processing|registration|customs|clearance|tax)\b/i.test(t) ||
+             /\b(processing fee|registration fee|clearance charges?|customs duty|security deposit|refundable deposit)\b/i.test(t);
+    }
+  },
+  {
+    id: "payment-method",
+    weight: 2,
+    title: "Asks for money in a way you cannot get back",
+    why: "Gift cards, crypto, UPI to a personal handle and wire transfers to strangers are chosen because they are hard to reverse.",
+    todo: "Never pay a stranger by gift card, crypto or a personal UPI ID. Use a method with a dispute process, or walk away.",
+    test: function (t) {
+      return /\b(gift card|google play card|amazon card|bitcoin|btc|usdt|crypto(currency)?|western union|moneygram|upi id|@(ybl|okaxis|oksbi|paytm|apl))\b/i.test(t);
+    }
+  },
+  {
+    id: "legal-threat",
+    weight: 3,
+    title: "Threat of police, court or arrest",
+    why: "Real police and courts do not demand money over text, and they never do it with a deadline and a payment link.",
+    todo: "Do not pay anything. Talk to a family member and, if you are unsure, call the local police station yourself.",
+    test: function (t) {
+      return /\b(cbi|police|customs|narcotics|court case|legal action|fir\b|arrest|warrant|summons|cyber ?cell)\b/i.test(t);
+    }
+  },
+  {
+    id: "job-offer",
+    weight: 2,
+    title: "Easy job or task offer",
+    why: "Part-time task jobs that pay per like, review or order are a known pattern: the first small payment is real to earn your trust, then you are asked to deposit money.",
+    todo: "Do not deposit anything. Real employers do not pay you through a Telegram group or ask you to pay first.",
+    test: function (t) {
+      return /\b(work from home|part[- ]time job|daily (income|earning|payout)|earn (rs\.?|inr|₹|\$)?\s?\d{3,}|per task|complete tasks?|like and subscribe|rating job|telegram (group|channel|me)|whatsapp me)\b/i.test(t);
+    }
+  },
+  {
+    id: "link",
+    weight: 2,
+    title: "Link that does not go where it claims",
+    why: "Shortened links and look-alike domains hide the real destination. The words in the message can say 'bank' while the link goes anywhere.",
+    todo: "Do not tap it. Open the company's app or type its address yourself.",
+    test: function (t) {
+      if (/\b(bit\.ly|tinyurl\.com|t\.co|rb\.gy|cutt\.ly|is\.gd|shorturl\.at)\b/i.test(t)) return true;
+      var urls = t.match(/https?:\/\/[^\s]+/gi) || [];
+      return urls.some(function (u) {
+        if (/\.(top|xyz|club|online|site|icu|buzz|link|click|shop|live)(\/|$|\?)/i.test(u)) return true;
+        if (/^https?:\/\/\d+\.\d+\.\d+\.\d+/.test(u)) return true;
+        if (/(bank|sbi|hdfc|icici|axis|kotak|paytm|phonepe|gpay|amazon|flipkart|irctc|epfo|incometax)[-._]?[a-z0-9-]*\.(com|in|net)\.(?!com|in|net)/i.test(u)) return true;
+        return false;
+      });
+    }
+  },
+  {
+    id: "off-platform",
+    weight: 1,
+    title: "Pushes you onto another app",
+    why: "Moving the conversation to WhatsApp or Telegram takes it away from any record and any moderation.",
+    todo: "Keep the conversation where it started, or stop replying.",
+    test: function (t) {
+      return /\b(whatsapp|telegram|signal|dm me|message me on|contact me on|join (our|this) (group|channel))\b/i.test(t);
+    }
+  },
+  {
+    id: "grammar",
+    weight: 1,
+    title: "Odd wording for an official message",
+    why: "Mismatched capitals, missing names and broken sentences are a sign the sender is not who they claim to be.",
+    todo: "Treat the message as unverified, whatever it says.",
+    test: function (t) {
+      if (/\b(dear (customer|user|sir\/madam|valued customer)|kindly (do the needful|revert)|your account is temporarily|do the needful|revert back)\b/i.test(t)) return true;
+      var words = t.split(/\s+/).filter(Boolean);
+      var shouty = words.filter(function (w) { return w.length > 3 && w === w.toUpperCase() && /[A-Z]/.test(w); });
+      return words.length > 8 && shouty.length >= 3;
+    }
+  },
+  {
+    id: "generic-sender",
+    weight: 1,
+    title: "No name, no reference number",
+    why: "A real notice about your account names you or quotes a reference. A generic greeting is sent to thousands of people at once.",
+    todo: "Assume it went to many people, not just you.",
+    test: function (t) {
+      var generic = /^(customer|user|users|sir|madam|member|valued customer|candidate|friend|client|account holder)$/i;
+      var greeting = t.match(/\b(?:dear|hi|hello)[ ,]+((?:mr|mrs|ms|dr)\.?\s+)?([A-Za-z]+)/i);
+      var hasName = false;
+      if (greeting) {
+        var first = (greeting[2] || "").trim();
+        hasName = Boolean(first) && !generic.test(first);
+      }
+      var hasRef = /\b(ref(erence)?( no| number)?[:\s#]*[A-Z0-9-]{5,}|txn|transaction id|case no)\b/i.test(t);
+      return !hasName && !hasRef && /\b(dear|hello|hi)\b/i.test(t);
+    }
+  },
+  {
+    id: "unrealistic",
+    weight: 2,
+    title: "An offer too good to be true",
+    why: "Guaranteed returns, doubling money and huge discounts on things that never discount are there to make you stop thinking.",
+    todo: "Compare with a source you trust before doing anything.",
+    test: function (t) {
+      return /\b(guaranteed (returns?|profit)|double your (money|investment)|risk[- ]free|100% (profit|returns?|genuine)|earn up to|investment plan|trading (signal|group)|forex)\b/i.test(t);
+    }
+  }
+];
+
+var SAMPLE_SCAM = "Dear Customer, your SBI account will be BLOCKED within 24 hours as your KYC is pending. Update immediately at http://sbi-kyc-verify.top/update and enter your account number, debit card number and OTP to complete verification. Failure to do so will result in suspension of services. Customer care: 9876543210 (WhatsApp only).";
+
+function analyze(text) {
+  var raw = String(text || "");
+  var t = raw.replace(/\s+/g, " ").trim();
+  if (!t) {
+    return { empty: true, score: 0, level: "none", findings: [] };
+  }
+  var findings = [];
+  for (var i = 0; i < RULES.length; i++) {
+    var rule = RULES[i];
+    var hit = false;
+    try { hit = rule.test(t); } catch (e) { hit = false; }
+    if (hit) findings.push({ id: rule.id, title: rule.title, why: rule.why, todo: rule.todo, weight: rule.weight });
+  }
+  var score = findings.reduce(function (a, f) { return a + f.weight; }, 0);
+  var level = score >= 6 ? "high" : (score >= 3 ? "medium" : "low");
+  return { empty: false, score: score, level: level, findings: findings };
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { RULES: RULES, analyze: analyze, SAMPLE_SCAM: SAMPLE_SCAM };
+}
+</script>
+
+<script>
+(function () {
+  var box = document.getElementById("message");
+  var out = document.getElementById("result");
+  var LEVEL_TEXT = {
+    high: "High risk: several warning signs",
+    medium: "Medium risk: some warning signs",
+    low: "Low risk: few warning signs",
+    none: "No warning signs found"
+  };
+
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) {
+      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c];
+    });
+  }
+
+  function render(result) {
+    out.className = "";
+    if (result.empty) {
+      out.className = "empty";
+      out.textContent = "Paste a message above and press Check message.";
+      return;
+    }
+    var html = "";
+    if (result.findings.length === 0) {
+      html += '<p class="level none">' + LEVEL_TEXT.none + "</p>";
+      html += '<p class="score">None of the ' + RULES.length + " warning-sign patterns SafeRead knows about appear in this message.</p>";
+      html += "<p>That is not a guarantee. SafeRead matches known wording, so a new scam can slip past it. If the message asks for money, codes or details, treat it as unsafe whatever this says.</p>";
+      html += "<h2>What to do next</h2><ul class=\"steps\">";
+      html += "<li>If it names a company, check inside that company's own app, not through the message.</li>";
+      html += "<li>If it asks for money or codes, do not reply.</li>";
+      html += "</ul>";
+      out.innerHTML = html;
+      return;
+    }
+    html += '<p class="level ' + result.level + '">' + LEVEL_TEXT[result.level] + "</p>";
+    html += '<p class="score">' + result.findings.length + " of " + RULES.length + " patterns matched, weight " + result.score + ".</p>";
+    html += '<ul class="findings">';
+    result.findings.forEach(function (f) {
+      html += "<li>";
+      html += '<p class="finding-title">' + esc(f.title) + "</p>";
+      html += '<p class="finding-why">' + esc(f.why) + "</p>";
+      html += '<p class="finding-todo">What to do: ' + esc(f.todo) + "</p>";
+      html += "</li>";
+    });
+    html += "</ul>";
+    html += "<h2>What to do next</h2><ul class=\"steps\">";
+    html += "<li>Do not click any link in the message or call any number it gives.</li>";
+    html += "<li>Open the company's own app, or the number printed on your card, and check there.</li>";
+    html += "<li>If money has already left your account, call your bank at once and report it.</li>";
+    html += "<li>In India, report it at cybercrime.gov.in or on the 1930 helpline.</li>";
+    html += "</ul>";
+    out.innerHTML = html;
+  }
+
+  document.getElementById("check").addEventListener("click", function () {
+    render(analyze(box.value));
+  });
+  document.getElementById("sample").addEventListener("click", function () {
+    box.value = SAMPLE_SCAM;
+    render(analyze(box.value));
+  });
+  document.getElementById("clear").addEventListener("click", function () {
+    box.value = "";
+    render(analyze(""));
+    box.focus();
+  });
+})();
+</script>
+</body>
+</html>
